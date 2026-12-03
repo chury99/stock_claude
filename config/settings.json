@@ -1,0 +1,13 @@
+{
+  "_설명": "stock_claude 설정값. 상대경로는 프로젝트 폴더(stock_claude) 기준. '_'로 시작하는 항목은 설명용이라 프로그램이 무시함. PC마다 다른 경로는 secrets.json의 paths에 있음",
+  "chart_cache": {
+    "cache_dir": "cache",
+    "_max_workers": "캐시 변환 병렬 프로세스 수",
+    "max_workers": 6
+  },
+  "telegram": {
+    "_enabled": "false로 바꾸면 메시지를 보내지 않음 (테스트 때 유용)",
+    "enabled": true,
+    "timeout": 10
+  }
+}
