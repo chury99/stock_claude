@@ -75,13 +75,25 @@ def _send(method: str, data: dict, files: dict | None = None) -> bool:
         return False
 
 
-def send_message(text: str, silent: bool = False) -> bool:
-    """텍스트 전송. 4096자를 넘으면 나눠서 보냄. silent=True면 알림음 없이."""
+def send_message(text: str, silent: bool = False, html: bool = False) -> bool:
+    """텍스트 전송. 4096자를 넘으면 나눠서 보냄. silent=True면 알림음 없이.
+    html=True면 <b>, <a href="...">이름</a> 등 텔레그램 HTML 태그 사용 (본문의 <, >, &는 escape_html로 처리)."""
     text = str(text) or "(빈 메시지)"
+    extra = {"parse_mode": "HTML", "disable_web_page_preview": True} if html else {}
     ok = True
     for i in range(0, len(text), MAX_LEN):
-        ok &= _send("sendMessage", {"text": text[i:i + MAX_LEN], "disable_notification": silent})
+        ok &= _send("sendMessage", {"text": text[i:i + MAX_LEN], "disable_notification": silent, **extra})
     return ok
+
+
+def escape_html(text: str) -> str:
+    """send_message(html=True)에 넣을 일반 텍스트의 특수문자 처리."""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def link_html(url: str, label: str) -> str:
+    """텔레그램 HTML 링크 (주소 대신 label이 보임)."""
+    return f'<a href="{escape_html(url)}">{escape_html(label)}</a>'
 
 
 def send_photo(path: str | Path, caption: str = "", silent: bool = False) -> bool:
@@ -114,4 +126,4 @@ def find_chat_ids() -> list[dict]:
     return [{"bot": me.get("username"), **v} for v in chats.values()]
 
 
-__all__ = ["send_message", "send_photo", "send_document", "find_chat_ids", "TelegramConfigError"]
+__all__ = ["send_message", "escape_html", "link_html", "send_photo", "send_document", "find_chat_ids", "TelegramConfigError"]

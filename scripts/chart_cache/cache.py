@@ -26,6 +26,7 @@ import sqlite3
 import time
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -39,6 +40,7 @@ TABLE_RE = re.compile(r"^ohlcv_(일봉|분봉)_(\d{6}|\d{8})$")
 DB_RE = re.compile(r"^ohlcv_(일봉|분봉)_[\d_]+\.db$")
 
 PRICE_COLS = ["시가", "고가", "저가", "종가"]
+SEQUENTIAL_MAX = 8  # 변환할 테이블이 이 개수 이하면 작업 프로세스 없이 바로 변환 (매일 증분 갱신은 보통 1~2개)
 
 
 def _nfc(s: str) -> str:
@@ -196,23 +198,48 @@ def update_cache(force: bool = False, workers: int | None = None, verbose: bool 
         failed = []
         if todo:
             log(f"[캐시] 변환 대상 테이블 {len(todo)}개")
-            n_workers = workers or config.MAX_WORKERS
             done = 0
-            with ProcessPoolExecutor(max_workers=n_workers) as ex:
-                futs = {ex.submit(_convert, k, d["db"], d["table"]): (k, d) for k, d in todo}
-                for fut in as_completed(futs):
-                    k, d = futs[fut]
-                    try:
-                        _, rows = fut.result()
-                    except Exception as e:  # noqa: BLE001
-                        failed.append(k)
-                        log(f"[실패] {k}: {e!r}")
-                        continue
-                    m["tables"][k] = {"db": d["db"], "table": d["table"], "src_rows": d["rows"], "rows": rows}
-                    done += 1
-                    if done % 20 == 0 or done == len(todo):
-                        save_manifest(m)
-                        log(f"[캐시] {done}/{len(todo)} 완료 ({time.time() - t0:.0f}s)")
+
+            def _record(k, d, rows):
+                nonlocal done
+                m["tables"][k] = {"db": d["db"], "table": d["table"], "src_rows": d["rows"], "rows": rows}
+                done += 1
+                if done % 20 == 0 or done == len(todo):
+                    save_manifest(m)
+                    log(f"[캐시] {done}/{len(todo)} 완료 ({time.time() - t0:.0f}s)")
+
+            remaining = list(todo)
+            if len(todo) > SEQUENTIAL_MAX:
+                # 병렬 변환. 실행 환경 때문에 작업 프로세스를 못 띄우면(대화형/표준입력 실행 등) 순차로 전환
+                n_workers = workers or config.MAX_WORKERS
+                try:
+                    with ProcessPoolExecutor(max_workers=n_workers) as ex:
+                        futs = {ex.submit(_convert, k, d["db"], d["table"]): (k, d) for k, d in todo}
+                        for fut in as_completed(futs):
+                            k, d = futs[fut]
+                            try:
+                                _, rows = fut.result()
+                            except BrokenProcessPool:
+                                raise
+                            except Exception as e:  # noqa: BLE001
+                                failed.append(k)
+                                log(f"[실패] {k}: {e!r}")
+                                continue
+                            _record(k, d, rows)
+                    remaining = []
+                except BrokenProcessPool:
+                    log("[캐시] 병렬 처리 불가 → 순차 변환으로 전환")
+                    remaining = [(k, d) for k, d in todo if k not in m["tables"]
+                                 or m["tables"][k]["src_rows"] != d["rows"]]
+                    failed = [k for k in failed if k not in dict(remaining)]
+            for k, d in remaining:
+                try:
+                    _, rows = _convert(k, d["db"], d["table"])
+                except Exception as e:  # noqa: BLE001
+                    failed.append(k)
+                    log(f"[실패] {k}: {e!r}")
+                    continue
+                _record(k, d, rows)
 
         if not failed:
             m["last_check"] = today  # 실패가 있으면 다음 실행 때 다시 시도

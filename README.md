@@ -9,12 +9,18 @@ stock_claude/
 ├── scripts/        파이썬 코드
 │   ├── settings.py     config 폴더 설정값/비밀값 읽기
 │   ├── chart_cache/    차트 데이터 캐시
-│   └── telegram_bot/   텔레그램 알림
+│   ├── telegram_bot/   텔레그램 알림
+│   ├── strategies/     매매 전략 (box_breakout: 박스권 돌파)
+│   ├── backtest/       백테스트 실행기·비교 실행기·리포트
+│   ├── analysis/       전략 구성 요소 검증 (종목 선정 변동성 예측력 등)
+│   └── html_report/    HTML 리포트 공통 양식
 ├── config/         설정값, API 키
-│   ├── settings.json          일반 설정 (원본 데이터 경로, 텔레그램 on/off 등)
-│   ├── secrets.example.json   API 키 템플릿
-│   └── secrets.json           실제 API 키·텔레그램 토큰·기본 경로 (git 제외)
-├── cache/          캐시 파일 (자동 생성)
+│   ├── settings.json              일반 설정 (캐시, 텔레그램 on/off 등)
+│   ├── strategy_box_breakout.json 박스권 돌파 전략 파라미터
+│   ├── secrets.example.json       API 키 템플릿
+│   └── secrets.json               실제 API 키·텔레그램 토큰·경로 (git 제외)
+├── cache/          캐시 파일 (자동 생성, git 제외)
+├── results/        백테스트 결과 CSV (git 제외)
 └── .venv/          파이썬 가상환경
 ```
 
@@ -31,8 +37,15 @@ cp config/secrets.example.json config/secrets.json   # 값 채우기
 PC마다 다른 경로는 `config/secrets.json`(git 제외)의 `paths`에만 둔다.
 
 ```json
-"paths": { "chart_source_dir": "/Volumes/외장SSD이름/.../데이터/차트수집" }
+"paths": {
+  "chart_source_dir": "/Volumes/외장SSD이름/.../데이터/차트수집",
+  "report_dir": "/리포트를/저장할/폴더",
+  "report_url": "http://웹서버주소/리포트폴더"
+}
 ```
+
+- `chart_source_dir`: 원본 차트 DB 폴더
+- `report_dir`: HTML 리포트 저장 폴더 / `report_url`: 그 폴더를 웹에서 여는 주소 (텔레그램 링크용)
 
 `config/settings.json`의 상대경로(`cache` 등)는 프로젝트 폴더(stock_claude) 기준이다.
 
@@ -98,3 +111,92 @@ send_document("trades.csv")
 
 - 전송에 실패해도 예외 없이 `False`를 반환 (알림 때문에 매매가 멈추지 않도록)
 - `config/settings.json`의 `telegram.enabled`를 `false`로 하면 전송하지 않음
+
+## 박스권 돌파 전략 (`strategies/box_breakout`)
+
+파라미터: `config/strategy_box_breakout.json`
+
+### 1) 대상 종목 선정
+
+매매일 **전날 장 마감까지의 일봉**만 사용한다 (당일 정보 사용 안 함).
+
+| 단계 | 조건 |
+|---|---|
+| 0 | 전일 일봉 전체 (코스피·코스닥·ETF 등) |
+| 1 | 종목명으로 ETF·ETN·스팩 등 제외 (`exclude_name_keywords`) |
+| 2 | TR%평균(14) 계산 가능 = 14거래일 이상 거래 (신규 상장 제외) |
+| 3 | 전일 종가 1,000원 이상 |
+| 4 | 최근 20일 평균 거래대금 50억 원 이상 |
+| 5 | TR%평균(14) 10% 이상 전부 선정 (개수 제한 없음, `min_metric` 10 / `top_n` 0) |
+
+- TR = max(고가, 전일 종가) − min(저가, 전일 종가)
+- **TR% = TR ÷ 그날 전일 종가 × 100**, **TR%평균(14) = 최근 14일 TR%의 단순평균**
+  (예전 기준 ATR% = 14일 TR(원) 평균 ÷ 전일 종가 보다 당일 변동성 예측이 좋아서 변경, `metric` "trp_mean")
+- 하루 대상 종목 수는 날마다 다름 (최근 3개월 평균 약 83종목). 포트폴리오는 자금을 20칸(`portfolio.slots`)으로 나눠 매수 1건당 1칸 사용 가정
+- 매매일에 거래가 없거나(거래정지 등) 직전 2일 분봉이 없는 종목은 매매에서 빠진다
+
+예시: 2026-12-03 매매일 (2026-12-02 장 마감 기준)
+
+| 단계 | 조건 | 남은 종목 |
+|---|---|---|
+| 0 | 전일 일봉 전체 | 4,324 |
+| 1 | ETF·ETN·스팩 등 종목명 제외 | 2,742 |
+| 2 | TR%평균(14) 계산 가능 (14거래일 이상 거래) | 2,735 |
+| 3 | 전일 종가 1,000원 이상 | 2,615 |
+| 4 | 20일 평균 거래대금 50억 원 이상 | 391 |
+| 5 | TR%평균(14) 10% 이상 선정 | 121 (1위 한진칼우 21.0%) |
+
+코드에서 단계별 남은 종목 수: `strategies.box_breakout.selection_funnel(전일지표, 파라미터)`
+
+### 2) ~ 5) 박스권·매수·매도
+
+- 박스권: 직전 2거래일 3분봉. 저항선 = 최고가, 폭 10% 이하, 저항선 터치 2회 이상
+- 매수: 3분봉 완성 시 종가가 저항선 돌파 → 그 종가로 매수 (09:03~15:00, 종목당 하루 1회)
+- 매도: 매수 후 고가 − 2×ATR(3분봉, 14개 단순이동평균) 이하로 종가 마감 시 트레일 매도 /
+  매수가 −3% 이하 손절 / 그 외 15:30 종가 청산 (오버나잇 없음)
+
+### 백테스트
+
+```bash
+.venv/bin/python -m backtest.box_breakout_bt                          # 최근 3개월 (기본)
+.venv/bin/python -m backtest.box_breakout_bt --all                    # 전체 기간
+.venv/bin/python -m backtest.box_breakout_bt --set box.max_width_pct=8
+.venv/bin/python -m backtest.sweep --title "비교 제목" --case "exit.stop_loss_pct=2" --case "exit.stop_loss_pct=4"
+```
+
+끝나면 HTML 리포트를 `secrets.json`의 `paths.report_dir`에 저장하고, 텔레그램으로 요약과 리포트 링크를 보낸다 (`--no-report`로 생략).
+
+리포트 구성: 핵심 지표 카드(누적·MDD·승률·일평균 대상 종목 등) → 전략 규칙 → 누적 수익률 →
+일별 대상 종목 수·일별 매매 종목 수 그래프 → 연도별·매도 사유별·거래 통계 → 거래 내역 → 거래 예시 차트(3분봉)
+
+텔레그램 요약 형식 (3줄 + 리포트 링크, 파일 첨부 없음):
+
+```
+총거래 N건, 일평균 N건, 승률 N%
+거래당 N%, 수익 N%, 손실 N%
+누적 N%, MDD N%
+```
+
+## 분석 (`analysis`)
+
+```bash
+.venv/bin/python -m analysis.volatility_prediction                   # 선정 지표의 당일 변동성 예측력 (최근 3개월)
+.venv/bin/python -m analysis.volatility_day_detail --day 20261203    # 하루치 전수 표 (TR%평균(14)·당일 TR%·당일고가%)
+```
+
+- 선정 1단계(종목명 → 지표 계산 가능 → 가격 → 거래대금) 통과 종목 전체로 검증
+- 최근 3개월 결과: TR%평균(14)와 당일 TR%의 순위상관 0.64 (ATR%(14)는 0.60) → 선정 지표로 채택
+
+## HTML 리포트 (`html_report`)
+
+- 파일 이름: `YYYYMMDD_HHMM_저항돌파_<버전>.html` (전략 백테스트 기본 리포트)
+- 버전업 없이 만드는 리포트(비교·분석): `YYYYMMDD_HHMM_저항돌파_<버전>_<내용>.html`
+  (예: `..._v3_트레일폭비교.html`, `..._v3_변동성전수20261203.html`)
+- 코드: `Report.save()` / `Report.save("내용")`
+- 버전은 `html_report.REPORT_VERSION`. 리포트 구성이나 전략 기준을 바꾸면 올리고 이력을 한 줄 추가
+
+| 버전 | 변경 |
+|---|---|
+| v1 | 거래 예시 차트 (3분봉 캔들, 저항선·지지선·매수·매도·트레일·손절선) |
+| v2 | 트레일 선(고가 − 2ATR)을 매수~매도 전 구간에 표시, 파일 이름에서 '백테스트' 제거 |
+| v3 | 종목 선정을 TR%평균(14) ≥ 10%로 변경, 일별 대상·매매 종목 수 그래프, 파일 이름 `저항돌파` 형식 |
