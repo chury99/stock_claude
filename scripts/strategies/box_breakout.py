@@ -3,6 +3,7 @@
 1) 전일까지의 일봉으로 오늘 변동성이 클 종목 선정
 2) 직전 N거래일 3분봉으로 박스권 여부와 저항선 판단
 3) 3분봉 완성 시점에 종가가 저항선을 돌파하면 매수
+   (장중 지지→저항: 당일 지지 구간 아래로 내려갔다가 지지 구간 윗단을 종가로 다시 넘어도 매수)
 4) 매수 후 최고가 - k×ATR(3분봉) 이하로 종가 마감하면 매도 (트레일링)
 5) 매수가 대비 -x% 이하로 종가 마감하면 손절
    장 마감까지 보유 중이면 종가(15:30 동시호가)에 청산
@@ -353,16 +354,26 @@ def simulate_day(code: str, lookback_bars: pd.DataFrame, today_bars: pd.DataFram
     R = box.resistance
 
     # 매수: 직전 봉 종가 <= 저항선 < 이번 봉 종가 (첫 봉의 직전 = 전일 종가)
-    entry_i = None
+    # 장중 지지→저항 (entry.intraday_flip): 당일 종가가 지지 구간 아랫단 밑으로 내려간 뒤
+    #   지지 구간 윗단을 종가로 다시 넘으면 매수 (지지 구간을 저항처럼 취급)
+    use_flip = (e.get("intraday_flip", False) and not box.flip
+                and not np.isnan(box.sup_hi) and box.sup_hi < R)
+    entry_i, broken, kind = None, False, None
     for i in range(len(cl)):
-        if not (start <= done[i] <= end):
-            continue
         pc = prev_close if i == 0 else cl[i - 1]
-        if pc <= R < cl[i] and (cl[i] / prev_close - 1) * 100 < e["max_change_pct"]:
-            entry_i = i
-            break
+        if start <= done[i] <= end and (cl[i] / prev_close - 1) * 100 < e["max_change_pct"]:
+            if pc <= R < cl[i]:
+                entry_i, kind = i, "breakout"
+                break
+            if use_flip and broken and pc <= box.sup_hi < cl[i]:
+                entry_i, kind = i, "intraday_flip"
+                break
+        if use_flip and cl[i] < box.support:
+            broken = True
     if entry_i is None:
         return None
+    if kind == "intraday_flip":
+        R = box.sup_hi
 
     slip = c["slippage_pct"] / 100
     entry_px = cl[entry_i]
@@ -394,7 +405,8 @@ def simulate_day(code: str, lookback_bars: pd.DataFrame, today_bars: pd.DataFram
         "매수시각": _t(int(done[entry_i])),
         "매수가": entry_px,
         "저항선": R,
-        "저항종류": ("지지→저항" if box.flip else "피벗 고점") if not np.isnan(box.res_lo) else "최고가",
+        "저항종류": ("장중 지지→저항" if kind == "intraday_flip" else
+                 ("지지→저항" if box.flip else "피벗 고점") if not np.isnan(box.res_lo) else "최고가"),
         "박스폭%": round(box.width_pct, 2),
         "터치": box.touches,
         "ATR(매수시)": round(float(atr[entry_i]), 2) if not np.isnan(atr[entry_i]) else np.nan,

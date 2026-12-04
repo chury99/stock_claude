@@ -79,6 +79,8 @@
     "end_time": "15:00",
     "_max_change_pct": "전일 종가 대비 상승률이 이 값(%) 이상이면 매수 안 함 (상한가 근처는 실제 체결 어려움)",
     "max_change_pct": 28.0,
+    "_intraday_flip": "장중 지지→저항: 당일 종가가 지지 구간 아랫단 밑으로 내려간 뒤 지지 구간 윗단을 종가로 다시 넘으면 매수 (pivot 전용)",
+    "intraday_flip": false,
     "_one_trade_per_day": "종목당 하루 1회만 매수",
     "one_trade_per_day": true
   },

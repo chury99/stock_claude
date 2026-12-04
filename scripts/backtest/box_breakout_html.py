@@ -41,7 +41,9 @@ def strategy_rules(p: dict) -> list[str]:
         f"{bb.pick_label(p)}",
         box_rule(p),
         f"<b>매수</b>: {e['bar_minutes']}분봉 완성 시 종가가 저항선 돌파 → 그 종가로 매수 "
-        f"({e['start_time']}~{e['end_time']}, 종목당 하루 1회, 전일 대비 +{e['max_change_pct']:g}% 이상이면 제외)",
+        f"({e['start_time']}~{e['end_time']}, 종목당 하루 1회, 전일 대비 +{e['max_change_pct']:g}% 이상이면 제외)"
+        + (". 장중 지지→저항: 당일 지지 구간 아래로 종가 마감한 뒤 지지 구간 윗단을 종가로 다시 넘어도 매수"
+           if e.get("intraday_flip") else ""),
         f"<b>매도</b>: 매수 후 최고가 − {x['trail_atr_mult']:g}×{atr} 이하로 종가 마감 시 트레일 매도 / "
         f"매수가 −{x['stop_loss_pct']:g}% 이하 손절 / 그 외 15:30 종가 청산 (오버나잇 없음)",
         f"<b>비용</b>: 수수료 {c['commission_pct']}%×2, 거래세 {c['tax_pct']}%, 슬리피지 {c['slippage_pct']}%. "
@@ -93,7 +95,7 @@ def backtest_report(trades: pd.DataFrame, daily: pd.DataFrame, p: dict, override
             color_keys=("누적 수익률%", "연환산%", "거래당 평균%"))
     r.notes(strategy_rules(p), title="전략 규칙")
     r.equity({"포트폴리오": daily}, title="누적 수익률")
-    daily_counts(r, daily)
+    daily_counts(r, daily, trades, p)
     r.table(_yearly(trades, daily), title="연도별", color_cols=("수익률%", "거래당 평균%"))
     if len(trades):
         g = trades.groupby("매도사유")["수익률%"].agg(["count", "mean"]).rename(
@@ -121,9 +123,24 @@ def backtest_report(trades: pd.DataFrame, daily: pd.DataFrame, p: dict, override
     return path
 
 
-def daily_counts(r: Report, daily: pd.DataFrame) -> None:
-    """일별 대상 종목 수 (선정 → 박스권 → 매수)."""
-    d = daily.sort_values("일자")
+def max_holding(trades: pd.DataFrame) -> pd.Series:
+    """일별 최대 동시 보유 종목 수. 매수시각~매도시각 동안 보유, 같은 시각이면 매도를 먼저 처리."""
+    out = {}
+    for day, g in trades.groupby("일자"):
+        ev = sorted([(t, 1) for t in g["매수시각"]] + [(t, -1) for t in g["매도시각"]], key=lambda e: (e[0], e[1]))
+        cur = peak = 0
+        for _, x in ev:
+            cur += x
+            peak = max(peak, cur)
+        out[pd.Timestamp(str(day))] = peak
+    return pd.Series(out, dtype=int)
+
+
+def daily_counts(r: Report, daily: pd.DataFrame, trades: pd.DataFrame, p: dict) -> None:
+    """일별 대상 종목 수 (선정 → 박스권 → 매수) + 최대 동시 보유."""
+    d = daily.sort_values("일자").copy()
+    d["보유"] = d["일자"].map(max_holding(trades) if len(trades) else {}).fillna(0).astype(int)
+    slots = p["portfolio"]["slots"]
     st = d[["후보", "박스", "매수"]]
     r.bars({f"{x:%m/%d}": v for x, v in zip(d["일자"], d["후보"])}, unit="",
            title=f"일별 대상 종목 수 (평균 {st['후보'].mean():.1f} · 최소 {st['후보'].min()} · 최대 {st['후보'].max()})",
@@ -132,8 +149,15 @@ def daily_counts(r: Report, daily: pd.DataFrame) -> None:
            title=f"일별 매매 종목 수 (평균 {st['매수'].mean():.2f} · 최소 {st['매수'].min()} · 최대 {st['매수'].max()} · "
                  f"매매 없는 날 {(st['매수'] == 0).sum()}일)",
            ref=(st["매수"].mean(), "평균"))
+    h = d["보유"]
+    r.bars({f"{x:%m/%d}": v for x, v in zip(d["일자"], h)}, unit="",
+           title=f"일별 최대 동시 보유 종목 수 (평균 {h.mean():.2f} · 최대 {h.max()} · "
+                 f"슬롯 {slots}개 초과한 날 {(h > slots).sum()}일)",
+           highlight=tuple(f"{x:%m/%d}" for x, v in zip(d["일자"], h) if v > slots),
+           ref=(slots, f"슬롯 {slots}"))
     t = pd.DataFrame({"일자": d["일자"].dt.strftime("%Y-%m-%d"), "대상 종목": d["후보"],
-                      "박스권": d["박스"], "매수": d["매수"], "당일 수익률%": d["포트수익률"] * 100})
+                      "박스권": d["박스"], "매수": d["매수"], "최대 동시 보유": h,
+                      "당일 수익률%": d["포트수익률"] * 100})
     r.table(t.iloc[::-1], title="일별 종목 수 상세 (최근순)", index=False, color_cols=("당일 수익률%",),
             scroll=True, collapsed="펼쳐 보기")
 
