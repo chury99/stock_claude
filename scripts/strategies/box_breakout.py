@@ -46,7 +46,7 @@ def load_params(overrides: dict | None = None) -> dict:
     return p
 
 
-CHOICES = {("selection", "metric"): ("trp_mean", "atr_pct", "range_pct"), ("exit", "atr_source"): ("3min", "daily")}
+CHOICES = {("selection", "metric"): ("trp_mean", "atr_pct", "range_pct"), ("box", "method"): ("pivot", "range"), ("exit", "atr_source"): ("3min", "daily")}
 
 
 def _validate(p: dict) -> None:
@@ -172,28 +172,157 @@ def atr_series(bars: pd.DataFrame, period: int) -> np.ndarray:
 @dataclass
 class Box:
     is_box: bool
-    resistance: float
-    support: float
-    width_pct: float
-    touches: int
+    resistance: float            # 매수 기준선 (pivot: 저항 구간 윗단 / range: 최고가)
+    support: float               # 지지선 (pivot: 지지 구간 아랫단 / range: 최저가)
+    width_pct: float             # (resistance − support) ÷ support × 100
+    touches: int                 # 저항 터치 횟수
+    res_lo: float = np.nan       # 저항 구간 아랫단 (pivot)
+    sup_hi: float = np.nan       # 지지 구간 윗단 (pivot)
+    sup_touches: int = 0
+    res_pivots: tuple = ()       # 저항 구간을 만든 피벗 고점 봉 위치
+    sup_pivots: tuple = ()       # 지지 구간을 만든 피벗 저점 봉 위치
+    reason: str = ""             # 박스 아님 사유 (분석용)
+    flip: bool = False           # 저항이 '깨진 지지 구간'에서 바뀐 것인지 (pivot, flip_support)
 
 
 def find_box(lookback: pd.DataFrame, p: dict) -> Box:
-    """직전 N일 n분봉으로 박스권 판단. 저항선 = 최고가, 지지선 = 최저가."""
-    b = p["box"]
+    """직전 N일 n분봉으로 박스권 판단. box.method 로 방식 선택 (pivot / range)."""
     if len(lookback) == 0:
-        return Box(False, np.nan, np.nan, np.nan, 0)
+        return Box(False, np.nan, np.nan, np.nan, 0, reason="데이터 없음")
+    return find_box_pivot(lookback, p) if p["box"].get("method", "range") == "pivot" else find_box_range(lookback, p)
+
+
+def find_box_range(lookback: pd.DataFrame, p: dict) -> Box:
+    """(예전 방식) 저항선 = 기간 최고가, 지지선 = 기간 최저가, 최고가 ±tol% 안 고가를 터치로 셈."""
+    b = p["box"]
     highs = lookback["고가"].to_numpy(float)
     res, sup = highs.max(), lookback["저가"].min()
     width = (res - sup) / sup * 100
     near = np.flatnonzero(highs >= res * (1 - b["touch_tolerance_pct"] / 100))
+    touches = _count_touches(near, b["touch_gap_bars"])
+    ok = b.get("min_width_pct", 0) <= width <= b["max_width_pct"] and touches >= b["min_touches"]
+    reason = "" if ok else ("폭 초과" if width > b["max_width_pct"] else
+                            "폭 미달" if width < b.get("min_width_pct", 0) else "저항 터치 부족")
+    return Box(bool(ok), float(res), float(sup), float(width), touches, reason=reason)
+
+
+def _count_touches(idx, gap: int) -> int:
+    """봉 위치 목록에서 gap봉 이상 떨어진 것만 별개의 터치로 센다 (붙어 있는 봉은 한 번)."""
     touches, last = 0, -10**9
-    for i in near:  # 연속된 봉은 한 번의 터치로 본다
-        if i - last >= b["touch_gap_bars"]:
+    for i in sorted(idx):
+        if i - last >= gap:
             touches += 1
         last = i
-    ok = width <= b["max_width_pct"] and touches >= b["min_touches"]
-    return Box(bool(ok), float(res), float(sup), float(width), touches)
+    return touches
+
+
+def pivot_points(x: np.ndarray, k: int, kind: str) -> np.ndarray:
+    """피벗 위치. kind='high': 좌우 k봉보다 높은 고점 / 'low': 좌우 k봉보다 낮은 저점.
+    같은 값이 이어지면 첫 봉만 (왼쪽은 엄격히 크거나 작아야 함). 양 끝 k봉은 확인 불가라 제외."""
+    out = []
+    for i in range(k, len(x) - k):
+        left, right = x[i - k:i], x[i + 1:i + k + 1]
+        if kind == "high" and x[i] > left.max() and x[i] >= right.max():
+            out.append(i)
+        elif kind == "low" and x[i] < left.min() and x[i] <= right.min():
+            out.append(i)
+    return np.array(out, dtype=int)
+
+
+def _zones(idx: np.ndarray, price: np.ndarray, tol: float) -> list[dict]:
+    """피벗들을 가격이 가까운 것끼리(구간 폭 ≤ tol) 묶는다. 가격 순으로 훑으며 묶음."""
+    if len(idx) == 0:
+        return []
+    order = idx[np.argsort(price[idx])]
+    zones, cur = [], [order[0]]
+    for i in order[1:]:
+        if price[i] - price[cur[0]] <= tol:
+            cur.append(i)
+        else:
+            zones.append(cur)
+            cur = [i]
+    zones.append(cur)
+    return [{"idx": tuple(sorted(int(i) for i in z)), "lo": float(price[list(z)].min()),
+             "hi": float(price[list(z)].max())} for z in zones]
+
+
+def find_box_pivot(lookback: pd.DataFrame, p: dict) -> Box:
+    """피벗 기반 지지·저항 구간.
+
+    1) 피벗 고점/저점: 좌우 pivot_bars봉보다 높은(낮은) 봉
+    2) 가격이 zone_atr_mult × ATR(직전 구간 3분봉 TR 평균) 안에 모인 피벗끼리 한 구간으로 묶음
+    3) 유효한 저항 구간: 피벗 터치 min_touches회 이상(서로 touch_gap_bars봉 이상 떨어짐) +
+       첫 터치 이후 종가가 구간 윗단을 넘은 적 없음 (깨지지 않은 저항)
+       유효한 지지 구간: 같은 방식, 첫 터치 이후 종가가 구간 아랫단 밑으로 내려간 적 없음
+    4) 마지막 종가 바로 위의 저항 구간, 바로 아래의 지지 구간을 고름
+       flip_support=true: 현재가가 지지 구간 아래로 내려가 있으면(지지 이탈) 그 지지 구간도 저항 후보
+       (이탈 후 종가로 구간 윗단을 되찾은 적 없을 때). 이때 지지 구간이 없으면 이탈 후 최저가를 지지로 봄
+    5) 박스 = 둘 다 있고, 저항 윗단 ÷ 지지 아랫단 폭 ≤ max_width_pct
+    매수 기준선 = 저항 구간 윗단 (꼬리까지 확실히 넘어서야 돌파)
+    """
+    b = p["box"]
+    h, l, c = (lookback[k].to_numpy(float) for k in ("고가", "저가", "종가"))
+    pc = np.r_[c[0], c[:-1]]
+    atr = float(np.mean(np.maximum(h, pc) - np.minimum(l, pc)))
+    tol = b["zone_atr_mult"] * atr
+    k, gap, need = b["pivot_bars"], b["touch_gap_bars"], b["min_touches"]
+    last = c[-1]
+
+    def valid(z, kind):
+        if _count_touches(z["idx"], gap) < need:
+            return False
+        after = c[z["idx"][0]:]
+        return after.max() <= z["hi"] if kind == "high" else after.min() >= z["lo"]
+
+    def flipped(z):
+        """지지 이탈: 터치 충분 + 첫 터치 이후 종가가 아랫단 밑으로 + 지금도 아래 + 이탈 후 윗단 회복 없음"""
+        if _count_touches(z["idx"], gap) < need or last >= z["lo"]:
+            return None
+        after = np.flatnonzero(c[z["idx"][0]:] < z["lo"])
+        if len(after) == 0:
+            return None
+        brk = z["idx"][0] + int(after[0])
+        return brk if c[brk:].max() <= z["hi"] else None
+
+    low_zones = _zones(pivot_points(l, k, "low"), l, tol)
+    res = [dict(z, flip=False) for z in _zones(pivot_points(h, k, "high"), h, tol) if valid(z, "high")]
+    if b.get("flip_support", False):
+        for z in low_zones:
+            brk = flipped(z)
+            if brk is not None:
+                res.append(dict(z, flip=True, brk=brk))
+    sup = [z for z in low_zones if valid(z, "low")]
+    res = min(res, key=lambda z: z["hi"]) if res else None      # 가장 가까운 위쪽 저항
+    sup = max(sup, key=lambda z: z["lo"]) if sup else None      # 가장 가까운 아래쪽 지지
+    flip = bool(res and res["flip"])
+    if flip and sup is not None and sup["hi"] >= res["lo"]:
+        sup = None
+    R = res["hi"] if res else float(h.max())
+    if sup:
+        S = sup["lo"]
+    elif flip:
+        S = float(l[res["brk"]:].min())                          # 이탈 후 최저가
+    else:
+        S = float(l.min())
+    width = (R - S) / S * 100
+    if res is None:
+        reason = "저항 구간 없음"
+    elif b.get("require_support", True) and sup is None and not flip:
+        reason = "지지 구간 없음"
+    elif sup is not None and sup["hi"] >= res["lo"]:
+        reason = "지지·저항 겹침"
+    elif width > b["max_width_pct"]:
+        reason = "폭 초과"
+    elif width < b.get("min_width_pct", 0):
+        reason = "폭 미달"
+    else:
+        reason = ""
+    return Box(reason == "", float(R), float(S), float(width),
+               _count_touches(res["idx"], gap) if res else 0,
+               res_lo=res["lo"] if res else np.nan, sup_hi=sup["hi"] if sup else np.nan,
+               sup_touches=_count_touches(sup["idx"], gap) if sup else 0,
+               res_pivots=res["idx"] if res else (), sup_pivots=sup["idx"] if sup else (),
+               reason=reason, flip=flip)
 
 
 # ----------------------------------------------------------------------------- 3)~5) 하루 시뮬레이션
@@ -265,6 +394,7 @@ def simulate_day(code: str, lookback_bars: pd.DataFrame, today_bars: pd.DataFram
         "매수시각": _t(int(done[entry_i])),
         "매수가": entry_px,
         "저항선": R,
+        "저항종류": ("지지→저항" if box.flip else "피벗 고점") if not np.isnan(box.res_lo) else "최고가",
         "박스폭%": round(box.width_pct, 2),
         "터치": box.touches,
         "ATR(매수시)": round(float(atr[entry_i]), 2) if not np.isnan(atr[entry_i]) else np.nan,

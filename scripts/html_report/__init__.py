@@ -5,7 +5,7 @@
     r.cards({"누적수익률": "-21.1%", ...})
     r.equity({"2×ATR": daily_df}, title="누적 수익률")
     r.table(df, title="연도별")
-    path = r.save()            # YYYYMMDD_HHMM_저항돌파_v3.html (secrets.json paths.report_dir)
+    path = r.save()            # YYYYMMDD_HHMM_저항돌파_v5.html (secrets.json paths.report_dir)
     path = r.save("트레일폭비교")  # YYYYMMDD_HHMM_저항돌파_v3_트레일폭비교.html (버전업 없는 리포트)
 
 """
@@ -24,7 +24,9 @@ from settings import secret_path
 #   v1 (2026-12-04): 거래 예시 차트(3분봉 캔들, 저항선·지지선·매수·매도·트레일·손절선) 추가
 #   v2 (2026-12-04): 트레일 선(고가−2ATR)을 매수~매도 전 구간에 표시하고 값·ATR 표기, 파일명에서 '백테스트' 제거
 #   v3 (2026-12-04): 종목 선정을 TR%평균(14) ≥ 10% (개수 제한 없음)로 변경, 일별 대상·매매 종목 수 그래프, 파일명 yyyymmdd_hhmm_저항돌파_v3[_내용]
-REPORT_VERSION = "v3"
+#   v4 (2026-12-04): 박스권을 피벗 기반 지지·저항 구간으로 판단, 차트에 구간 띠·피벗 표시
+#   v5 (2026-12-04): 지지 이탈 시 지지 구간을 저항으로 보고 매수(지지→저항), 저항 종류별 성과 표, 박스 폭 최소 4%
+REPORT_VERSION = "v5"
 REPORT_PREFIX = "저항돌파"
 
 PALETTE = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#65a30d", "#475569",

@@ -38,7 +38,8 @@ def main() -> None:
         ts, pf = trade_stats(trades), portfolio(daily)
         reasons = trades["매도사유"].value_counts(normalize=True).mul(100) if len(trades) else {}
         curves[label] = daily
-        row = {"조합": label, **{k: ts.get(k) for k in ["거래수", "승률%", "평균수익률%", "평균이익%", "평균손실%",
+        row = {"조합": label, "일평균 대상": daily["후보"].mean(), "일평균 박스권": daily["박스"].mean(),
+               "일평균 매수": daily["매수"].mean(), **{k: ts.get(k) for k in ["거래수", "승률%", "평균수익률%", "평균이익%", "평균손실%",
                                                      "Profit Factor", "평균보유봉수"]},
                **{k: pf.get(k) for k in ["누적수익률%", "연환산(CAGR)%", "MDD%", "샤프(연)", "거래일수"]},
                **{f"{r}%": reasons.get(r, 0.0) for r in ["트레일", "손절", "장마감"]}}

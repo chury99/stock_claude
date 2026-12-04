@@ -16,6 +16,21 @@ from html_report import report_link
 from telegram_bot import escape_html, link_html, send_message
 
 
+def box_rule(p: dict) -> str:
+    b, e = p["box"], p["entry"]
+    head = f"<b>박스권</b>: 직전 {b['lookback_days']}거래일 {e['bar_minutes']}분봉. "
+    if b.get("method") == "pivot":
+        return (head + f"피벗(좌우 {b['pivot_bars']}봉보다 높은 고점·낮은 저점)을 {b['zone_atr_mult']:g}×ATR 안에서 "
+                f"묶어 구간으로 만들고, 터치 {b['min_touches']}회 이상·이후 종가로 깨지지 않은 구간 중 "
+                f"현재가 바로 위 저항 구간·바로 아래 지지 구간 선택. 폭(저항 윗단÷지지 아랫단) "
+                f"{b.get('min_width_pct', 0):g}~{b['max_width_pct']:g}%. "
+                f"매수 기준선 = 저항 구간 윗단"
+                + (". 현재가가 지지 구간 아래로 이탈해 있으면 그 지지 구간도 저항 후보(지지→저항)"
+                   if b.get("flip_support") else ""))
+    return (head + f"저항선 = 최고가, 폭 {b['max_width_pct']}% 이하, "
+            f"저항선 ±{b['touch_tolerance_pct']}% 터치 {b['min_touches']}회 이상")
+
+
 def strategy_rules(p: dict) -> list[str]:
     s, b, e, x, c = p["selection"], p["box"], p["entry"], p["exit"], p["cost"]
     atr = (f"3분봉 ATR({x['atr_period']})" if x.get("atr_source", "3min") == "3min"
@@ -24,8 +39,7 @@ def strategy_rules(p: dict) -> list[str]:
         f"<b>종목 선정</b>: 전일까지 일봉 기준 ETF·ETN·스팩 등 종목명 제외 → 지표 계산 가능 → "
         f"종가 {s['min_price']:,}원 이상 → {s['value_period']}일 평균 거래대금 {s['min_avg_value'] / 100:,.0f}억 이상 → "
         f"{bb.pick_label(p)}",
-        f"<b>박스권</b>: 직전 {b['lookback_days']}거래일 {e['bar_minutes']}분봉. 저항선 = 최고가, "
-        f"폭 {b['max_width_pct']}% 이하, 저항선 ±{b['touch_tolerance_pct']}% 터치 {b['min_touches']}회 이상",
+        box_rule(p),
         f"<b>매수</b>: {e['bar_minutes']}분봉 완성 시 종가가 저항선 돌파 → 그 종가로 매수 "
         f"({e['start_time']}~{e['end_time']}, 종목당 하루 1회, 전일 대비 +{e['max_change_pct']:g}% 이상이면 제외)",
         f"<b>매도</b>: 매수 후 최고가 − {x['trail_atr_mult']:g}×{atr} 이하로 종가 마감 시 트레일 매도 / "
@@ -86,8 +100,14 @@ def backtest_report(trades: pd.DataFrame, daily: pd.DataFrame, p: dict, override
             columns={"count": "거래수", "mean": "평균%"})
         g["비중%"] = g["거래수"] / len(trades) * 100
         r.table(g, title="매도 사유별", color_cols=("평균%",))
+        if "저항종류" in trades and trades["저항종류"].nunique() > 1:
+            k = trades.groupby("저항종류")["수익률%"].agg(
+                거래수="count", 평균="mean", 승률=lambda x: (x > 0).mean() * 100).rename(
+                columns={"평균": "거래당%", "승률": "승률%"})
+            k["비중%"] = k["거래수"] / len(trades) * 100
+            r.table(k, title="저항 종류별 (피벗 고점 / 이탈한 지지 구간)", color_cols=("거래당%",))
         r.table(pd.DataFrame([ts]).T.rename(columns={0: "값"}), title="거래 통계")
-        cols = ["일자", "종목명", "매수시각", "매수가", "저항선", "매도시각", "매도가", "매도사유", "보유봉수", "수익률%"]
+        cols = ["일자", "종목명", "매수시각", "매수가", "저항선", *(["저항종류"] if "저항종류" in trades else []), "매도시각", "매도가", "매도사유", "보유봉수", "수익률%"]
         r.table(trades[cols].iloc[::-1], title=f"거래 내역 ({len(trades):,}건, 최근순)", index=False,
                 color_cols=("수익률%",), scroll=True, collapsed="펼쳐 보기")
     if len(trades):
@@ -138,7 +158,7 @@ def trade_examples(r: Report, trades: pd.DataFrame, p: dict) -> None:
                 f'<span>매수 {t["매수시각"]} {t["매수가"]:,.0f} → 매도 {t["매도시각"]} {t["매도가"]:,.0f} '
                 f'({escape(t["매도사유"])})</span>'
                 f'<b class="{cls}">{ret:+.2f}%</b></div>')
-        r.html(f'<div class="panel" style="margin-bottom:12px">{head}{svg}{legend_html()}</div>')
+        r.html(f'<div class="panel" style="margin-bottom:12px">{head}{svg}{legend_html(p)}</div>')
 
 
 # ----------------------------------------------------------------------------- 파라미터 비교

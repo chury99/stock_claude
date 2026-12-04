@@ -16,9 +16,8 @@ UP, DOWN = "#e53935", "#1e88e5"          # 상승 빨강 / 하락 파랑
 RES, SUP, TRAIL, STOP = "#f59e0b", "#94a3b8", "#16a34a", "#a855f7"
 
 
-def _replay(trade: pd.Series, p: dict) -> dict | None:
-    """거래 하나를 원본 데이터로 다시 시뮬레이션해서 차트에 필요한 정보를 얻는다."""
-    code, day = trade["종목코드"], str(trade["일자"])
+def _replay(code: str, day: str, p: dict) -> dict | None:
+    """종목·매매일 하나를 원본 데이터로 다시 시뮬레이션해서 차트에 필요한 정보를 얻는다 (매수 없으면 trade=None)."""
     lbd, n = p["box"]["lookback_days"], p["entry"]["bar_minutes"]
     daily = load_daily(pd.Timestamp(day) - pd.Timedelta(days=120), day, codes=code, auto_update=False)
     ind = bb.daily_indicators(daily, p)
@@ -34,29 +33,44 @@ def _replay(trade: pd.Series, p: dict) -> dict | None:
     box = bb.find_box(lbb, p)
     t = bb.simulate_day(code, lbb, tdb, float(prev["종가"]), float(today["종가"]), box, p,
                         daily_atr=float(prev["atr"]), detail=True)
-    if t is None:
+    if len(lbb) == 0:
         return None
     return {"lb": lbb, "td": tdb, "trade": t, "box": box}
 
 
 def trade_svg(trade: pd.Series, p: dict) -> str | None:
-    r = _replay(trade, p)
+    out = day_chart(trade["종목코드"], str(trade["일자"]), p)
+    return out["svg"] if out and out["trade"] else None
+
+
+def day_chart(code: str, day: str, p: dict) -> dict | None:
+    """종목·매매일 차트. 박스(구간)와, 매수가 있으면 매수·매도·트레일·손절선까지 그림.
+    반환 {svg, box, trade(없으면 None)}"""
+    r = _replay(code, day, p)
     if r is None:
         return None
-    lb, td, t, box = r["lb"], r["td"], r["trade"], r["box"]
-    d = t["_detail"]
+    svg = _draw(r["lb"], r["td"], r["trade"], r["box"])
+    return {"svg": svg, "box": r["box"], "trade": r["trade"]}
+
+
+def _draw(lb: pd.DataFrame, td: pd.DataFrame, t: dict | None, box) -> str:
+    d = t["_detail"] if t else None
     bars = pd.concat([lb, td], ignore_index=True)
     nlb, N = len(lb), len(lb) + len(td)
-    ei = nlb + d["entry_i"]
-    xi = nlb + d["exit_i"] if d["exit_i"] is not None else N - 1
-    trail = np.r_[np.full(nlb, np.nan), d["trail"]]
+    if d:
+        ei = nlb + d["entry_i"]
+        xi = nlb + d["exit_i"] if d["exit_i"] is not None else N - 1
+        trail = np.r_[np.full(nlb, np.nan), d["trail"]]
+    else:
+        ei = xi = N
+        trail = np.full(N, np.nan)
 
     W, H, L, R, T = 1000, 460, 12, 78, 30
     PH, VH, GAP = 330, 60, 14           # 가격 영역, 거래량 영역 높이
     pw = W - L - R
     tv = trail[ei + 1:xi + 1]
     tv = tv[~np.isnan(tv)]
-    lo = min(bars["저가"].min(), d["stop_px"], tv.min() if len(tv) else np.inf)
+    lo = min(bars["저가"].min(), d["stop_px"] if d else np.inf, tv.min() if len(tv) else np.inf)
     hi = max(bars["고가"].max(), box.resistance)
     pad = (hi - lo) * 0.05
     lo, hi = lo - pad, hi + pad
@@ -100,12 +114,28 @@ def trade_svg(trade: pd.Series, p: dict) -> str | None:
                  f'fill="{col}"/>')
         g.append(f'<rect x="{x - cw / 2:.1f}" y="{YV(vol[k]):.1f}" width="{cw:.1f}" '
                  f'height="{T + PH + GAP + VH - YV(vol[k]):.1f}" fill="{col}" opacity="0.45"/>')
+    # 피벗 방식: 저항·지지 구간 띠와 구간을 만든 피벗 표시
+    xe = X(nlb - 1) + cw / 2
+    if not np.isnan(box.res_lo):
+        g.append(f'<rect x="{L}" y="{Y(box.resistance):.1f}" width="{W - R - L}" '
+                 f'height="{max(Y(box.res_lo) - Y(box.resistance), 1.5):.1f}" fill="{RES}" opacity="0.22"/>')
+    if not np.isnan(box.sup_hi):
+        g.append(f'<rect x="{L}" y="{Y(box.sup_hi):.1f}" width="{xe - L:.1f}" '
+                 f'height="{max(Y(box.support) - Y(box.sup_hi), 1.5):.1f}" fill="{SUP}" opacity="0.30"/>')
+    for k in box.res_pivots:   # 지지→저항이면 저점 피벗이므로 봉 아래에 표시
+        cy = Y(l[k]) + 7 if box.flip else Y(h[k]) - 7
+        g.append(f'<circle cx="{X(k):.1f}" cy="{cy:.1f}" r="3.5" fill="{RES}" stroke="var(--panel)"/>')
+    for k in box.sup_pivots:
+        g.append(f'<circle cx="{X(k):.1f}" cy="{Y(l[k]) + 7:.1f}" r="3.5" fill="{SUP}" stroke="var(--panel)"/>')
     # 저항선, 지지선
     g.append(f'<line x1="{L}" x2="{W - R}" y1="{Y(box.resistance):.1f}" y2="{Y(box.resistance):.1f}" '
              f'stroke="{RES}" stroke-width="1.6" stroke-dasharray="6 4"/>'
-             f'<text x="{W - R + 6}" y="{Y(box.resistance) - 6:.1f}" style="fill:{RES}">저항</text>')
+             f'<text x="{W - R + 6}" y="{Y(box.resistance) - 6:.1f}" style="fill:{RES}">'
+             f'{"지지→저항" if box.flip else "저항"}</text>')
     g.append(f'<line x1="{L}" x2="{X(nlb - 1):.1f}" y1="{Y(box.support):.1f}" y2="{Y(box.support):.1f}" '
              f'stroke="{SUP}" stroke-width="1.2" stroke-dasharray="4 4"/>')
+    if not d:
+        return f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" aria-label="거래 차트">' + "".join(g) + "</svg>"
     # 손절선, 트레일 선
     g.append(f'<line x1="{X(ei):.1f}" x2="{X(xi):.1f}" y1="{Y(d["stop_px"]):.1f}" y2="{Y(d["stop_px"]):.1f}" '
              f'stroke="{STOP}" stroke-width="1.4" stroke-dasharray="3 3"/>')
@@ -129,8 +159,13 @@ def trade_svg(trade: pd.Series, p: dict) -> str | None:
     return (f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" aria-label="거래 차트">' + "".join(g) + "</svg>")
 
 
-def legend_html() -> str:
-    items = [(RES, "저항선 (직전 2일 최고가)"), (SUP, "지지선"), (TRAIL, "트레일 선 = 매수 후 고가 − 2×ATR(3분봉 14)"), (STOP, "손절선 (−3%)"),
+def legend_html(p: dict | None = None) -> str:
+    if p is not None and p["box"].get("method") == "pivot":
+        box_items = [(RES, "저항 구간 (띠) · 매수 기준 = 윗단 점선 · ● 피벗 고점 (지지→저항이면 이탈한 지지 구간의 저점)"),
+                     (SUP, "지지 구간 (띠) · ● 피벗 저점")]
+    else:
+        box_items = [(RES, "저항선 (직전 2일 최고가)"), (SUP, "지지선")]
+    items = [*box_items, (TRAIL, "트레일 선 = 매수 후 고가 − 2×ATR(3분봉 14)"), (STOP, "손절선 (−3%)"),
              (UP, "▲ 매수"), (DOWN, "▼ 매도")]
     return '<div class="legend">' + "".join(
         f'<span><i style="background:{c}"></i>{html.escape(s)}</span>' for c, s in items) + "</div>"
@@ -148,6 +183,12 @@ def pick_examples(trades: pd.DataFrame, n_extreme: int = 2) -> pd.DataFrame:
         i = next((k for k in i if k not in labels), None)
         if i is not None:
             labels[i] = f"{reason} 대표"
+    if "저항종류" in trades:   # 지지→저항 거래가 있으면 이익·손실 1건씩 추가
+        fl = trades[(trades["저항종류"] == "지지→저항") & ~trades.index.isin(list(labels))]
+        if len(fl):
+            labels[fl["수익률%"].idxmax()] = "지지→저항 이익"
+            if len(fl) > 1:
+                labels[fl["수익률%"].idxmin()] = "지지→저항 손실"
     ex = trades.loc[list(labels)].copy()
     ex["예시"] = [labels[i] for i in ex.index]
     return ex
